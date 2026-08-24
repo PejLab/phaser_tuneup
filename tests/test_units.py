@@ -37,6 +37,52 @@ class TestVectorizedConnectionPvalues:
         assert list(phaser.compute_conflicting_config_pvalues([], [], 0.01)) == []
 
 
+class TestUnphasedSampleFastPath:
+    """format_unphased_sample_fast must reproduce write_vcf's slow path for
+    non-phased records byte-for-byte (FORMAT=GT first, phaser tags appended)."""
+
+    def slow_reference(self, sample, n_fmt_fields):
+        # replica of the historical inline logic in write_vcf for unphased records
+        fields = sample.split(":")
+        orig_gt = fields[0]
+        genotype = list(orig_gt)
+        if "|" in genotype:
+            genotype.remove("|")
+        if "/" in genotype:
+            genotype.remove("/")
+        total = n_fmt_fields + 6  # PG,PB,PI,PW,PC,PM appended in this order
+        fields += [""] * (total - len(fields))
+        fields[n_fmt_fields + 0] = "/".join(sorted(genotype))
+        fields[n_fmt_fields + 1] = "."
+        fields[n_fmt_fields + 2] = "."
+        fields[n_fmt_fields + 3] = orig_gt
+        fields[n_fmt_fields + 4] = "."
+        fields[n_fmt_fields + 5] = "."
+        return ":".join(fields)
+
+    CASES = [
+        ("0|1:5,5:10", 3),
+        ("1|0:5,5:10", 3),
+        ("0/1", 3),           # sample shorter than FORMAT: pad with empty fields
+        ("./.:.:.", 3),
+        ("1|2:0,5,5:10", 3),
+        ("0|0:9,0:9", 3),
+        ("1|1:0,9:9", 3),
+        ("10|2:7", 2),        # two-digit allele index: char-based PG logic preserved
+        ("0/1:6,4:10", 3),
+        ("0|1", 1),           # FORMAT is just GT
+    ]
+
+    def test_matches_slow_reference(self):
+        for sample, n_fmt in self.CASES:
+            got = phaser.format_unphased_sample_fast(sample, n_fmt)
+            want = self.slow_reference(sample, n_fmt)
+            assert got == want, "sample=%r n_fmt=%d" % (sample, n_fmt)
+
+    def test_returns_none_when_sample_has_more_fields_than_format(self):
+        assert phaser.format_unphased_sample_fast("0:1:2:3:4", 3) is None
+
+
 class TestMergeReadVars:
     def test_new_chrom_and_reads_are_added(self):
         read_vars = collections.OrderedDict()
