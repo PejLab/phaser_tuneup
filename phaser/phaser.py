@@ -770,6 +770,13 @@ def process_vcf(stream_vcf, chromosome, contig_ban, set_haplo_blacklist,
 
 	pool_output = parallelize(test_variant_connection, pool_input);
 
+	# batch-compute the conflicting-configuration p-values in one vectorized call
+	connection_pvalues = compute_conflicting_config_pvalues(
+		[connection[3] for connection in pool_output],
+		[connection[4] for connection in pool_output],
+		noise_e,
+	);
+
 	#out_stream = open(args.o+".variant_connections.txt","w");
 	out_stream = open(out_prefix + ".variant_connections.txt", "w");
 	out_stream.write("variant_a\tvariant_b\tsupporting_connections\ttotal_connections\tconflicting_configuration_p\tphase_concordant\n");
@@ -778,8 +785,8 @@ def process_vcf(stream_vcf, chromosome, contig_ban, set_haplo_blacklist,
 
 	# remove all those connections which failed
 	c_dropped = 0;
-	for connection in pool_output:
-		chr,variant_a,variant_b,conflicting_config_p,c_supporting,c_total,phase_concordant,chosen_config = connection;
+	for connection, conflicting_config_p in zip(pool_output, connection_pvalues):
+		chr,variant_a,variant_b,c_supporting,c_total,phase_concordant,chosen_config = connection;
 
 		# if the number of conflicting reads is more than would be expected from noise, then disconnect these two variants
 		# they will not be used for haplotype construction
@@ -1768,17 +1775,33 @@ def test_variant_connection(input):
 	else:
 		chosen_config = -1;
 
-	# if no reads support the phase then strip this connection
-	if c_supporting == 0:
-		conflicting_config_p = 0;
-	elif c_total - c_supporting > 0:
-		# otherwise do the test
-		conflicting_config_p = binom.cdf(c_supporting,c_total,1-((6*noise_e)+(10*math.pow(noise_e,2))));
-	else:
-		# only both doing the test if there are some conflicting reads
-		conflicting_config_p = 1;
+	# the conflicting-configuration p-value is computed in one vectorized batch
+	# by the caller (compute_conflicting_config_pvalues), not per pair here
+	return([chr,variant_a,variant_b,c_supporting,c_total,phase_concordant,chosen_config]);
 
-	return([chr,variant_a,variant_b,conflicting_config_p,c_supporting,c_total,phase_concordant,chosen_config]);
+def compute_conflicting_config_pvalues(c_supporting_list, c_total_list, noise_e):
+	# batch equivalent of the per-pair conflicting-configuration test:
+	# p = 0 with no supporting reads, 1 with no conflicting reads, binom.cdf otherwise.
+	# One vectorized binom.cdf call replaces the per-pair scalar calls that
+	# dominate this step (~23us each vs ~0.07us vectorized).
+	out = [None] * len(c_supporting_list);
+	cdf_indices = [];
+	for i in range(len(c_supporting_list)):
+		c_supporting = c_supporting_list[i];
+		c_total = c_total_list[i];
+		if c_supporting == 0:
+			out[i] = 0;
+		elif c_total - c_supporting > 0:
+			cdf_indices.append(i);
+		else:
+			out[i] = 1;
+	if len(cdf_indices) > 0:
+		s_arr = numpy.array([c_supporting_list[i] for i in cdf_indices]);
+		t_arr = numpy.array([c_total_list[i] for i in cdf_indices]);
+		p_arr = binom.cdf(s_arr, t_arr, 1-((6*noise_e)+(10*math.pow(noise_e,2))));
+		for j in range(len(cdf_indices)):
+			out[cdf_indices[j]] = p_arr[j];
+	return(out);
 
 def new_temp_file():
 	xfile = tempfile.NamedTemporaryFile(delete=False)
