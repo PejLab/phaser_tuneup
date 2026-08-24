@@ -1,0 +1,9 @@
+contig	position	variantID	refAllele	altAllele	refCount	altCount	totalCount
+chr20	1001	chr20_1001_A_G	A	G	3	3	6
+chr20	1031	chr20_1031_C_T	C	T	5	5	10
+chr20	1061	chr20_1061_G_A	G	A	5	5	10
+chr20	1091	chr20_1091_T_C	T	C	5	5	10
+chr20	2001	chr20_2001_A_C	A	C	3	2	5
+chr20	2501	chr20_2501_A_G_T	G	T	3	3	6
+chr21	5001	chr21_5001_T_G	T	G	4	4	8
+chr21	5031	chr21_5031_A_C	A	C	4	4	8

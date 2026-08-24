@@ -1,0 +1,3 @@
+contig	start	stop	length	variants	variant_ids	variant_alleles	reads_hap_a	reads_hap_b	reads_total	edges_supporting	edges_total	annotated_phase	phase_concordant	gw_phase	gw_confidence
+chr20	1001	1091	90	4	rs20a,rs20b,rs20c,rs20d	A,T,G,T|G,C,A,C	5	5	10	5.0	5.0	0000|1111	1	0000|1111	1
+chr21	5001	5031	30	2	rs21a,rs21b	T,A|G,C	4	4	8	1.0	1.0	0-|1-	1	00|11	1.0

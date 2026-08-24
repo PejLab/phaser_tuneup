@@ -1,0 +1,3 @@
+contig	start	stop	variants	variantCount	variantsBlacklisted	variantCountBlacklisted	haplotypeA	haplotypeB	aCount	bCount	totalCount	blockGWPhase	gwStat	max_haplo_maf	bam	aReads	bReads
+chr20	1001	1091	chr20_1001_A_G,chr20_1031_C_T,chr20_1061_G_A,chr20_1091_T_C	4		0	A,T,G,T	G,C,A,C	5	5	10	0|1	1	0	fixture	2,3,1;2,3,1,0,4;0,4,2,3,1;2,3,1,0,4	3,4,2;3,4,2,0,1;0,1,3,4,2;3,4,2,0,1
+chr21	5001	5031	chr21_5001_T_G,chr21_5031_A_C	2		0	T,A	G,C	4	4	8	0|1	1.0	0	fixture	3,2,0,1;3,2,0,1,3,2,0,1	1,3,2,0;1,3,2,0,1,3,2,0
