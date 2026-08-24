@@ -669,14 +669,7 @@ def process_vcf(stream_vcf, chromosome, contig_ban, set_haplo_blacklist,
 					dict_variant_reads[variant]['other_reads'] += output[0][variant]['other_reads'];
 
 		for output in pool_output:
-			if output[3] not in read_vars: read_vars[output[3]] = collections.OrderedDict()
-
-		for output in pool_output:
-			for read in output[1]:
-				if variant not in read_vars[output[3]]:
-					read_vars[output[3]][read] = output[1][read];
-				else:
-					read_vars[output[3]][read]  += output[1][read];
+			merge_read_vars(read_vars, output[3], output[1]);
 
 		bam_reads = 0;
 		for output in pool_output:
@@ -1358,6 +1351,17 @@ def process_vcf(stream_vcf, chromosome, contig_ban, set_haplo_blacklist,
 	if args.process_slow == 1:
 		print(('     Completed processes for contig/chromosome "{}" in {} hh:mm:ss'.
 		  format(chromosome, time.strftime("%H:%M:%S", time.gmtime(time.time() - start_time)))))
+
+def merge_read_vars(read_vars, chrom, chrom_read_vars):
+	# merge one pool output's read -> variants map into the global per-chromosome map;
+	# a read already present (e.g. from another BAM) accumulates variants
+	if chrom not in read_vars: read_vars[chrom] = collections.OrderedDict()
+	target = read_vars[chrom];
+	for read, read_variants in chrom_read_vars.items():
+		if read not in target:
+			target[read] = read_variants;
+		else:
+			target[read] = target[read] + read_variants;
 
 def generate_connectivity_map(chrom):
 	global read_vars;
