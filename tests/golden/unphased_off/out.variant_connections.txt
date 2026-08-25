@@ -1,0 +1,8 @@
+variant_a	variant_b	supporting_connections	total_connections	conflicting_configuration_p	phase_concordant
+chr20_1001_A_G	chr20_1031_C_T	6	7	0.0	1
+chr20_1001_A_G	chr20_1061_G_A	6	6	1	1
+chr20_1001_A_G	chr20_1091_T_C	6	6	1	1
+chr20_1031_C_T	chr20_1061_G_A	10	10	1	1
+chr20_1031_C_T	chr20_1091_T_C	10	10	1	1
+chr20_1061_G_A	chr20_1091_T_C	10	10	1	1
+chr21_5001_T_G	chr21_5031_A_C	8	8	1	.

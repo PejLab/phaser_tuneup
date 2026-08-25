@@ -669,14 +669,7 @@ def process_vcf(stream_vcf, chromosome, contig_ban, set_haplo_blacklist,
 					dict_variant_reads[variant]['other_reads'] += output[0][variant]['other_reads'];
 
 		for output in pool_output:
-			if output[3] not in read_vars: read_vars[output[3]] = collections.OrderedDict()
-
-		for output in pool_output:
-			for read in output[1]:
-				if variant not in read_vars[output[3]]:
-					read_vars[output[3]][read] = output[1][read];
-				else:
-					read_vars[output[3]][read]  += output[1][read];
+			merge_read_vars(read_vars, output[3], output[1]);
 
 		bam_reads = 0;
 		for output in pool_output:
@@ -777,6 +770,13 @@ def process_vcf(stream_vcf, chromosome, contig_ban, set_haplo_blacklist,
 
 	pool_output = parallelize(test_variant_connection, pool_input);
 
+	# batch-compute the conflicting-configuration p-values in one vectorized call
+	connection_pvalues = compute_conflicting_config_pvalues(
+		[connection[3] for connection in pool_output],
+		[connection[4] for connection in pool_output],
+		noise_e,
+	);
+
 	#out_stream = open(args.o+".variant_connections.txt","w");
 	out_stream = open(out_prefix + ".variant_connections.txt", "w");
 	out_stream.write("variant_a\tvariant_b\tsupporting_connections\ttotal_connections\tconflicting_configuration_p\tphase_concordant\n");
@@ -785,8 +785,8 @@ def process_vcf(stream_vcf, chromosome, contig_ban, set_haplo_blacklist,
 
 	# remove all those connections which failed
 	c_dropped = 0;
-	for connection in pool_output:
-		chr,variant_a,variant_b,conflicting_config_p,c_supporting,c_total,phase_concordant,chosen_config = connection;
+	for connection, conflicting_config_p in zip(pool_output, connection_pvalues):
+		chr,variant_a,variant_b,c_supporting,c_total,phase_concordant,chosen_config = connection;
 
 		# if the number of conflicting reads is more than would be expected from noise, then disconnect these two variants
 		# they will not be used for haplotype construction
@@ -1359,6 +1359,17 @@ def process_vcf(stream_vcf, chromosome, contig_ban, set_haplo_blacklist,
 		print(('     Completed processes for contig/chromosome "{}" in {} hh:mm:ss'.
 		  format(chromosome, time.strftime("%H:%M:%S", time.gmtime(time.time() - start_time)))))
 
+def merge_read_vars(read_vars, chrom, chrom_read_vars):
+	# merge one pool output's read -> variants map into the global per-chromosome map;
+	# a read already present (e.g. from another BAM) accumulates variants
+	if chrom not in read_vars: read_vars[chrom] = collections.OrderedDict()
+	target = read_vars[chrom];
+	for read, read_variants in chrom_read_vars.items():
+		if read not in target:
+			target[read] = read_variants;
+		else:
+			target[read] = target[read] + read_variants;
+
 def generate_connectivity_map(chrom):
 	global read_vars;
 	global dict_variant_reads;
@@ -1764,17 +1775,33 @@ def test_variant_connection(input):
 	else:
 		chosen_config = -1;
 
-	# if no reads support the phase then strip this connection
-	if c_supporting == 0:
-		conflicting_config_p = 0;
-	elif c_total - c_supporting > 0:
-		# otherwise do the test
-		conflicting_config_p = binom.cdf(c_supporting,c_total,1-((6*noise_e)+(10*math.pow(noise_e,2))));
-	else:
-		# only both doing the test if there are some conflicting reads
-		conflicting_config_p = 1;
+	# the conflicting-configuration p-value is computed in one vectorized batch
+	# by the caller (compute_conflicting_config_pvalues), not per pair here
+	return([chr,variant_a,variant_b,c_supporting,c_total,phase_concordant,chosen_config]);
 
-	return([chr,variant_a,variant_b,conflicting_config_p,c_supporting,c_total,phase_concordant,chosen_config]);
+def compute_conflicting_config_pvalues(c_supporting_list, c_total_list, noise_e):
+	# batch equivalent of the per-pair conflicting-configuration test:
+	# p = 0 with no supporting reads, 1 with no conflicting reads, binom.cdf otherwise.
+	# One vectorized binom.cdf call replaces the per-pair scalar calls that
+	# dominate this step (~23us each vs ~0.07us vectorized).
+	out = [None] * len(c_supporting_list);
+	cdf_indices = [];
+	for i in range(len(c_supporting_list)):
+		c_supporting = c_supporting_list[i];
+		c_total = c_total_list[i];
+		if c_supporting == 0:
+			out[i] = 0;
+		elif c_total - c_supporting > 0:
+			cdf_indices.append(i);
+		else:
+			out[i] = 1;
+	if len(cdf_indices) > 0:
+		s_arr = numpy.array([c_supporting_list[i] for i in cdf_indices]);
+		t_arr = numpy.array([c_total_list[i] for i in cdf_indices]);
+		p_arr = binom.cdf(s_arr, t_arr, 1-((6*noise_e)+(10*math.pow(noise_e,2))));
+		for j in range(len(cdf_indices)):
+			out[cdf_indices[j]] = p_arr[j];
+	return(out);
 
 def new_temp_file():
 	xfile = tempfile.NamedTemporaryFile(delete=False)
@@ -1850,6 +1877,8 @@ def write_vcf(out_prefix, chromosome_of_interest):
 	last_out_format_fields = None;
 	last_out_format_str = None;
 	last_tag_index = None;
+	last_n_fmt_fields = 0;
+	last_fast_path = False;
 	for line in vcf_in:
 		vcf_columns = line.replace("\n","").split("\t");
 		if "##FORMAT" in line:
@@ -1895,6 +1924,10 @@ def write_vcf(out_prefix, chromosome_of_interest):
 					last_tag_index = {};
 					for tag in phaser_tags:
 						last_tag_index[tag] = last_out_format_fields.index(tag);
+					last_n_fmt_fields = len(fmt_fields);
+					# fast path requires GT first and all phaser tags appended
+					# (none already present in the input FORMAT)
+					last_fast_path = (last_gt_index == 0) and (len(last_out_format_fields) == len(fmt_fields) + len(phaser_tags));
 					last_format = fmt;
 
 				gt_index = last_gt_index;
@@ -1902,95 +1935,106 @@ def write_vcf(out_prefix, chromosome_of_interest):
 					vcf_format_fields = last_out_format_fields;
 					vcf_columns[8] = last_out_format_str;
 
-					# Keep only the phased sample column (input is pre-cut when multi-sample).
-					sample_fields = vcf_columns[9].split(":");
-					orig_gt = sample_fields[gt_index] if gt_index < len(sample_fields) else "./."
-					genotype = list(orig_gt);
-
-					if "|" in genotype: genotype.remove("|");
-					if "/" in genotype: genotype.remove("/");
-
-					sample_fields += ['']*(len(vcf_format_fields) - len(sample_fields));
-
 					# Generate unique ID (avoid building all_alleles unless needed).
 					ref_allele = vcf_columns[3];
 					alt_field = vcf_columns[4];
 					unique_id = chrom + args.id_separator + str(pos) + args.id_separator + ref_allele + args.id_separator + alt_field.replace(",", args.id_separator);
 
-					if unique_id in set_phased_vars:
-						# retrieve the correct allele number of each allele
-						# issue because if a site is multi-allelic it will be converted to 0/1 (ie 0/2 converted to 0/1)
-						alleles_out = [];
-						gw_phase_out = ["",""];
-						block_index = haplotype_lookup[unique_id][2];
+					is_phased_var = unique_id in set_phased_vars;
 
-						all_alleles = [ref_allele] + alt_field.split(",");
-						allele_to_vcf_index = {};
-						for i in range(0,len(all_alleles)):
-							allele_to_vcf_index[all_alleles[i]] = i;
-						tag_i = last_tag_index;
+					# Fast path for the dominant case: unphased record, GT first,
+					# tags appended -> avoid splitting/rejoining the sample column.
+					fast_sample = None;
+					if is_phased_var == False and last_fast_path == True:
+						fast_sample = format_unphased_sample_fast(vcf_columns[9], last_n_fmt_fields);
 
-						for allele in haplotype_lookup[unique_id][1].split("|"):
-							allele_base = dict_variant_reads[unique_id]['alleles'][int(allele)];
-							vcf_allele_index = allele_to_vcf_index[allele_base];
-
-							# get the genome wide phase
-							gw_phase = dict_variant_reads[unique_id]['gw_phase'][int(allele)]
-							if isinstance(gw_phase, int) == True:
-								gw_phase_out[gw_phase] = str(vcf_allele_index);
-
-							alleles_out.append(str(vcf_allele_index));
-
-						# get rsID for each of the variants on the haplotype
-						variants_out = [];
-						for variant in haplotype_lookup[unique_id][0]:
-							# if ":" is in the rsid need to replace it, otherwise it will mess up output
-							variants_out.append(dict_variant_reads[variant]['rsid'].replace(":","_"));
-						# get the p-value, if there was one for the block
-						# pval = haplotype_pvalue_lookup[list_to_string(haplotype_lookup[unique_id][0])];
-						gw_stat = haplotype_gw_stat_lookup[list_to_string(haplotype_lookup[unique_id][0])];
-						max_block_maf = haplotype_max_maf_lookup[list_to_string(haplotype_lookup[unique_id][0])];
-
-						# if desired to overwrite input phase with GW phase, do it here
-						if "-" not in gw_phase_out:
-							new_phase = "|".join(gw_phase_out);
-							if gw_stat >= args.gw_phase_vcf_min_confidence:
-								if "|" in sample_fields[gt_index] and sample_fields[gt_index] != new_phase: phase_corrections += 1;
-								if "/" in sample_fields[gt_index] and sample_fields[gt_index] != "./." and sample_fields[gt_index] != new_phase: unphased_phased += 1;
-
-								if args.gw_phase_vcf == 1 or args.gw_phase_vcf == 2:
-									sample_fields[gt_index] = new_phase;
-
-							if args.gw_phase_vcf == 2 and gw_stat < args.gw_phase_vcf_min_confidence:
-								sample_fields[gt_index] = "|".join(alleles_out);
-
-						sample_fields[tag_i['PG']] = "|".join(alleles_out);
-						sample_fields[tag_i['PB']] = ",".join(variants_out);
-						sample_fields[tag_i['PI']] = str(block_index);
-						sample_fields[tag_i['PM']] = str(max_block_maf);
-						sample_fields[tag_i['PW']] = "|".join(gw_phase_out);
-						sample_fields[tag_i['PC']] = str(gw_stat);
-
-						# ADD PS IF NEEDED
-						if args.gw_phase_vcf == 2 and gw_stat < args.gw_phase_vcf_min_confidence:
-							if 'PS' not in vcf_format_fields:
-								# Make local copies so we don't mutate cached format lists.
-								vcf_format_fields = list(vcf_format_fields) + ["PS"];
-								vcf_columns[8] += ":PS";
-								sample_fields.append('');
-							sample_fields[vcf_format_fields.index('PS')] = str(block_index);
-
-						vcf_columns[9] = ":".join(sample_fields);
-
+					if fast_sample is not None:
+						vcf_columns[9] = fast_sample;
 					else:
-						tag_i = last_tag_index;
-						sample_fields[tag_i['PG']] = "/".join(sorted(genotype));
-						sample_fields[tag_i['PB']] = '.';
-						sample_fields[tag_i['PI']] = '.';
-						sample_fields[tag_i['PM']] = '.';
-						sample_fields[tag_i['PW']] = sample_fields[gt_index];
-						sample_fields[tag_i['PC']] = '.';
-						vcf_columns[9] = ":".join(sample_fields);
+						# Keep only the phased sample column (input is pre-cut when multi-sample).
+						sample_fields = vcf_columns[9].split(":");
+						orig_gt = sample_fields[gt_index] if gt_index < len(sample_fields) else "./."
+						genotype = list(orig_gt);
+
+						if "|" in genotype: genotype.remove("|");
+						if "/" in genotype: genotype.remove("/");
+
+						sample_fields += ['']*(len(vcf_format_fields) - len(sample_fields));
+
+						if is_phased_var:
+							# retrieve the correct allele number of each allele
+							# issue because if a site is multi-allelic it will be converted to 0/1 (ie 0/2 converted to 0/1)
+							alleles_out = [];
+							gw_phase_out = ["",""];
+							block_index = haplotype_lookup[unique_id][2];
+
+							all_alleles = [ref_allele] + alt_field.split(",");
+							allele_to_vcf_index = {};
+							for i in range(0,len(all_alleles)):
+								allele_to_vcf_index[all_alleles[i]] = i;
+							tag_i = last_tag_index;
+
+							for allele in haplotype_lookup[unique_id][1].split("|"):
+								allele_base = dict_variant_reads[unique_id]['alleles'][int(allele)];
+								vcf_allele_index = allele_to_vcf_index[allele_base];
+
+								# get the genome wide phase
+								gw_phase = dict_variant_reads[unique_id]['gw_phase'][int(allele)]
+								if isinstance(gw_phase, int) == True:
+									gw_phase_out[gw_phase] = str(vcf_allele_index);
+
+								alleles_out.append(str(vcf_allele_index));
+
+							# get rsID for each of the variants on the haplotype
+							variants_out = [];
+							for variant in haplotype_lookup[unique_id][0]:
+								# if ":" is in the rsid need to replace it, otherwise it will mess up output
+								variants_out.append(dict_variant_reads[variant]['rsid'].replace(":","_"));
+							# get the p-value, if there was one for the block
+							# pval = haplotype_pvalue_lookup[list_to_string(haplotype_lookup[unique_id][0])];
+							gw_stat = haplotype_gw_stat_lookup[list_to_string(haplotype_lookup[unique_id][0])];
+							max_block_maf = haplotype_max_maf_lookup[list_to_string(haplotype_lookup[unique_id][0])];
+
+							# if desired to overwrite input phase with GW phase, do it here
+							if "-" not in gw_phase_out:
+								new_phase = "|".join(gw_phase_out);
+								if gw_stat >= args.gw_phase_vcf_min_confidence:
+									if "|" in sample_fields[gt_index] and sample_fields[gt_index] != new_phase: phase_corrections += 1;
+									if "/" in sample_fields[gt_index] and sample_fields[gt_index] != "./." and sample_fields[gt_index] != new_phase: unphased_phased += 1;
+
+									if args.gw_phase_vcf == 1 or args.gw_phase_vcf == 2:
+										sample_fields[gt_index] = new_phase;
+
+								if args.gw_phase_vcf == 2 and gw_stat < args.gw_phase_vcf_min_confidence:
+									sample_fields[gt_index] = "|".join(alleles_out);
+
+							sample_fields[tag_i['PG']] = "|".join(alleles_out);
+							sample_fields[tag_i['PB']] = ",".join(variants_out);
+							sample_fields[tag_i['PI']] = str(block_index);
+							sample_fields[tag_i['PM']] = str(max_block_maf);
+							sample_fields[tag_i['PW']] = "|".join(gw_phase_out);
+							sample_fields[tag_i['PC']] = str(gw_stat);
+
+							# ADD PS IF NEEDED
+							if args.gw_phase_vcf == 2 and gw_stat < args.gw_phase_vcf_min_confidence:
+								if 'PS' not in vcf_format_fields:
+									# Make local copies so we don't mutate cached format lists.
+									vcf_format_fields = list(vcf_format_fields) + ["PS"];
+									vcf_columns[8] += ":PS";
+									sample_fields.append('');
+								sample_fields[vcf_format_fields.index('PS')] = str(block_index);
+
+							vcf_columns[9] = ":".join(sample_fields);
+
+						else:
+							tag_i = last_tag_index;
+							sample_fields[tag_i['PG']] = "/".join(sorted(genotype));
+							sample_fields[tag_i['PB']] = '.';
+							sample_fields[tag_i['PI']] = '.';
+							sample_fields[tag_i['PM']] = '.';
+							sample_fields[tag_i['PW']] = sample_fields[gt_index];
+							sample_fields[tag_i['PC']] = '.';
+							vcf_columns[9] = ":".join(sample_fields);
 
 				# if VCF contains multiple samples, only output the phased sample
 				out_cols = vcf_columns[0:9] + [vcf_columns[9]];
@@ -2012,6 +2056,25 @@ def write_vcf(out_prefix, chromosome_of_interest):
 	subprocess.check_call("set -euo pipefail && " + tabix_cmd + " -f -p vcf " + vcf_gz_path, shell=True, executable='/bin/bash')
 
 	return([unphased_phased, phase_corrections]);
+
+def format_unphased_sample_fast(sample, n_fmt_fields):
+	# Fast path for the (dominant) unphased records in write_vcf: append the
+	# phaser tags (PG,PB,PI,PW,PC,PM) to the sample column without splitting
+	# and rejoining it. Only valid when GT is the first FORMAT field and the
+	# phaser tags were appended after the original FORMAT fields.
+	# Returns None when the sample has more fields than FORMAT (caller must
+	# use the generic slow path).
+	n_sample_fields = sample.count(":") + 1;
+	if n_sample_fields > n_fmt_fields:
+		return None;
+	sep = sample.find(":");
+	gt = sample if sep == -1 else sample[:sep];
+	genotype = list(gt);
+	if "|" in genotype: genotype.remove("|");
+	if "/" in genotype: genotype.remove("/");
+	pg = "/".join(sorted(genotype));
+	pad = ":" * (n_fmt_fields - n_sample_fields);
+	return sample + pad + ":" + pg + ":.:.:" + gt + ":.:.";
 
 def str_join(joiner,list):
 	list = map(str, list);
